@@ -26,14 +26,20 @@ async def get_or_create_active_turn_role(guild: discord.Guild) -> discord.Role:
 
 
 async def assign_active_turn(guild: discord.Guild, member: discord.Member):
-    role = await get_or_create_active_turn_role(guild)
-    await member.add_roles(role)
+    try:
+        role = await get_or_create_active_turn_role(guild)
+        await member.add_roles(role)
+    except discord.HTTPException:
+        pass
 
 
 async def remove_active_turn(guild: discord.Guild, member: discord.Member):
-    role = discord.utils.get(guild.roles, name=ACTIVE_TURN_ROLE)
-    if role and role in member.roles:
-        await member.remove_roles(role)
+    try:
+        role = discord.utils.get(guild.roles, name=ACTIVE_TURN_ROLE)
+        if role and role in member.roles:
+            await member.remove_roles(role)
+    except discord.HTTPException:
+        pass
 
 
 async def strip_active_turn_from_all(guild: discord.Guild):
@@ -707,19 +713,22 @@ class GameCog(commands.Cog):
         if message.author.id != state.current_player_id:
             return
 
-        # Delete before any other checks — ensures cleanup even if timer just expired
+        # Capture turn_id before any await so timer-fired turn advances don't corrupt it
+        turn_id = state.turn_id
+
+        # Delete the message regardless of timer state — cleans up buzzer-beater messages
         try:
             await message.delete()
         except discord.HTTPException:
             pass
 
+        # These checks happen after delete so the message is always cleaned up first
         if not state.accepting_input:
             return
         if self.pending_vote.get(message.guild.id):
             return
 
-        word = message.content.strip().split()[0]  # first token only
-        turn_id = state.turn_id  # capture before any awaits
+        word = message.content.strip().split()[0]
         await self._process_submission(message.guild, message.channel, state, message.author, word, turn_id)
 
     async def _process_submission(
@@ -749,10 +758,10 @@ class GameCog(commands.Cog):
                                        f"**{word}** has already been used!")
             return
 
-        # 3. Dictionary check — await, so verify turn hasn't changed after
+        # 3. Dictionary check — await, so verify state hasn't changed after
         valid, reason = await is_real_word(word_lower)
-        if state.turn_id != turn_id:
-            return  # timer expired and next turn started while API was in flight
+        if state.turn_id != turn_id or not state.active:
+            return  # timer expired (turn advanced or game ended) while API was in flight
         if not valid:
             await self._handle_invalid(guild, channel, state, member, word,
                                        f"**{word}** — {reason}.")
@@ -805,7 +814,8 @@ class GameCog(commands.Cog):
         member = guild.get_member(submitter_id)
         name = member.display_name if member else "Player"
         flavor = _flavor_message(name, remaining, state.timer_seconds)
-        await channel.send(f"✅ **{word}** — {flavor} ({len(state.used_words)} words)")
+        count = len(state.used_words)
+        await channel.send(f"✅ **{word}** — {flavor} ({'1 word' if count == 1 else f'{count} words'})")
 
         await remove_active_turn(guild, member)
         await self.advance_to_next_turn(guild, channel, state)
@@ -933,7 +943,7 @@ class GameCog(commands.Cog):
     async def _cancel_timer(self, guild_id: int | discord.Guild):
         gid = guild_id if isinstance(guild_id, int) else guild_id.id
         task = self.timer_tasks.pop(gid, None)
-        if task and not task.done():
+        if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
         msg = self.timer_messages.pop(gid, None)
         if msg:
